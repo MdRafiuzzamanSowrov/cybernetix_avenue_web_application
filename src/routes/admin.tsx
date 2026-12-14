@@ -11,7 +11,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { listLearnerEmails } from "@/lib/users.functions";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
-import { Shield, Users, Flag, Plus, Trash2, Upload, Trophy, Pencil, ChevronRight } from "lucide-react";
+import { Shield, Users, Flag, Plus, Trash2, Upload, Trophy, Pencil, ChevronRight, ImagePlus } from "lucide-react";
 
 export const Route = createFileRoute("/admin")({
   head: () => ({
@@ -65,6 +65,11 @@ interface ChallengeRow {
   created_at: string;
 }
 
+interface GalleryImage {
+  name: string;
+  url: string;
+}
+
 function AdminPage() {
   const { user, isAdmin, loading, refreshRoles } = useAuth();
   const navigate = useNavigate();
@@ -74,11 +79,15 @@ function AdminPage() {
   const [roles, setRoles] = useState<RoleRow[]>([]);
   const [subs, setSubs] = useState<SubmissionRow[]>([]);
   const [challenges, setChallenges] = useState<ChallengeRow[]>([]);
-  const [tab, setTab] = useState<"users" | "submissions" | "challenges">("users");
+  const [tab, setTab] = useState<"users" | "submissions" | "challenges" | "gallery">("users");
   const [userQuery, setUserQuery] = useState("");
   const [chalQuery, setChalQuery] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [editing, setEditing] = useState<ChallengeRow | null>(null);
+  const [galleryImages, setGalleryImages] = useState<GalleryImage[]>([]);
+  const [galleryFiles, setGalleryFiles] = useState<File[]>([]);
+  const [galleryLoading, setGalleryLoading] = useState(false);
+  const [galleryBusy, setGalleryBusy] = useState(false);
 
   useEffect(() => {
     if (loading) return;
@@ -91,6 +100,57 @@ function AdminPage() {
       navigate({ to: "/dashboard" });
     }
   }, [user, isAdmin, loading, navigate]);
+
+  const loadGallery = async () => {
+    setGalleryLoading(true);
+    const { data, error } = await supabase.storage
+      .from("gallery-images")
+      .list("", { limit: 100, sortBy: { column: "created_at", order: "desc" } });
+    if (error) {
+      toast.error("Could not load gallery photos");
+      setGalleryLoading(false);
+      return;
+    }
+    const imageFiles = (data ?? []).filter((file) => Boolean(file.id));
+    const signedImages = await Promise.all(
+      imageFiles.map(async (file): Promise<GalleryImage | null> => {
+        const { data: signed, error: signedError } = await supabase.storage
+          .from("gallery-images")
+          .createSignedUrl(file.name, 60 * 60);
+        return signedError || !signed ? null : { name: file.name, url: signed.signedUrl };
+      }),
+    );
+    setGalleryImages(signedImages.filter((image): image is GalleryImage => image !== null));
+    setGalleryLoading(false);
+  };
+
+  const uploadGalleryPhotos = async () => {
+    if (galleryFiles.length === 0) return;
+    setGalleryBusy(true);
+    try {
+      for (const [index, file] of galleryFiles.entries()) {
+        const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "-") || "image";
+        const path = `${Date.now()}-${index}-${safeName}`;
+        const { error } = await supabase.storage.from("gallery-images").upload(path, file);
+        if (error) throw error;
+      }
+      toast.success(`${galleryFiles.length} photo${galleryFiles.length === 1 ? "" : "s"} uploaded`);
+      setGalleryFiles([]);
+      await loadGallery();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not upload photos");
+    } finally {
+      setGalleryBusy(false);
+    }
+  };
+
+  const deleteGalleryPhoto = async (image: GalleryImage) => {
+    if (!confirm(`Delete ${image.name} from the gallery?`)) return;
+    const { error } = await supabase.storage.from("gallery-images").remove([image.name]);
+    if (error) return toast.error("Could not delete this photo");
+    toast.success("Gallery photo deleted");
+    await loadGallery();
+  };
 
   const loadData = async () => {
     const [{ data: p }, { data: r }, { data: s }, { data: c }] = await Promise.all([
@@ -109,7 +169,10 @@ function AdminPage() {
   };
 
   useEffect(() => {
-    if (isAdmin) loadData();
+    if (isAdmin) {
+      loadData();
+      loadGallery();
+    }
   }, [isAdmin]);
 
   const rolesFor = (uid: string) => roles.filter((r) => r.user_id === uid).map((r) => r.role);
@@ -212,6 +275,13 @@ function AdminPage() {
               icon={<Flag className="h-5 w-5" />}
               label="Flag submissions"
               count={subs.length}
+            />
+            <AdminSectionButton
+              active={tab === "gallery"}
+              onClick={() => setTab("gallery")}
+              icon={<ImagePlus className="h-5 w-5" />}
+              label="Gallery photos"
+              count={galleryImages.length}
             />
           </div>
         </div>
@@ -404,6 +474,69 @@ function AdminPage() {
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "gallery" && (
+          <div className="space-y-6">
+            <form
+              className="space-y-4 rounded-lg border border-border bg-card p-5 sm:p-6"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void uploadGalleryPhotos();
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <ImagePlus className="h-5 w-5 text-terminal" />
+                <h2 className="font-mono text-sm">$ ./gallery --upload-photos</h2>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="gallery-photo-files" className="font-mono text-xs">Choose photos</Label>
+                <Input
+                  id="gallery-photo-files"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  multiple
+                  onChange={(event) => {
+                    setGalleryFiles(Array.from(event.currentTarget.files ?? []));
+                    event.currentTarget.value = "";
+                  }}
+                />
+                <p className="text-xs text-muted-foreground">JPEG, PNG, WebP or GIF · up to 15 MB per photo</p>
+                {galleryFiles.length > 0 && (
+                  <p className="break-words text-xs text-muted-foreground">
+                    {galleryFiles.map((file) => file.name).join(", ")}
+                  </p>
+                )}
+              </div>
+              <Button type="submit" disabled={galleryBusy || galleryFiles.length === 0} className="font-mono">
+                <Upload className="mr-2 h-4 w-4" />
+                {galleryBusy ? "Uploading…" : `Upload ${galleryFiles.length || "photos"}`}
+              </Button>
+            </form>
+
+            <div>
+              <h2 className="mb-3 text-sm font-medium text-muted-foreground">Current gallery photos</h2>
+              {galleryLoading ? (
+                <p className="rounded-lg border border-border bg-card p-8 text-center text-sm text-muted-foreground">Loading photos…</p>
+              ) : galleryImages.length === 0 ? (
+                <p className="rounded-lg border border-border bg-card p-8 text-center text-sm text-muted-foreground">No photos uploaded yet.</p>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {galleryImages.map((image) => (
+                    <figure key={image.name} className="overflow-hidden rounded-lg border border-border bg-card">
+                      <img src={image.url} alt={image.name} width={720} height={540} loading="lazy" className="aspect-[4/3] w-full object-cover" />
+                      <figcaption className="flex min-w-0 items-center justify-between gap-2 p-3">
+                        <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{image.name}</span>
+                        <Button type="button" size="icon" variant="ghost" aria-label={`Delete ${image.name}`} onClick={() => void deleteGalleryPhoto(image)}>
+                          <Trash2 className="h-4 w-4 text-destructive" />
+                        </Button>
+                      </figcaption>
+                    </figure>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
